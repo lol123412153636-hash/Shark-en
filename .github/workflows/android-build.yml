@@ -30,4 +30,70 @@ jobs:
           # compileSdk 37.0 is published as "platforms;android-37.0"
           "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
 
-      - uses: grad
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Check plugin-portal / Maven Central connectivity (diagnostic)
+        run: |
+          set -x
+          curl -sSL -o /dev/null -w "plugin-portal: %{http_code}\n" \
+            "https://plugins.gradle.org/m2/org/jetbrains/kotlin/plugin/compose/org.jetbrains.kotlin.plugin.compose.gradle.plugin/2.4.20/org.jetbrains.kotlin.plugin.compose.gradle.plugin-2.4.20.pom" || true
+          curl -sSL -o /dev/null -w "maven-central: %{http_code}\n" \
+            "https://repo1.maven.org/maven2/org/jetbrains/kotlin/compose-compiler-gradle-plugin/2.4.20/compose-compiler-gradle-plugin-2.4.20.pom" || true
+
+      - name: Assemble debug APK
+        working-directory: app
+        run: |
+          chmod +x gradlew
+          # services.gradle.org currently answers 504 for these distributions,
+          # and the wrapper pins gradle-9.7.1 whose CDN object is missing.
+          # CI-only: swap in a mirror of 9.7.0, trying several hosts.
+          URLS=(
+            "https://mirrors.cloud.tencent.com/gradle/gradle-9.7.0-bin.zip"
+            "https://mirrors.huaweicloud.com/gradle/gradle-9.7.0-bin.zip"
+            "https://mirrors.aliyun.com/macports/distfiles/gradle/gradle-9.7.0-bin.zip"
+            "https://services.gradle.org/distributions/gradle-9.7.0-bin.zip"
+            "https://services.gradle.org/distributions/gradle-9.7.1-bin.zip"
+          )
+
+          run_build() {
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace \
+              -Dorg.gradle.internal.http.socketTimeout=180000 \
+              -Dorg.gradle.internal.http.connectionTimeout=180000
+          }
+
+          for url in "${URLS[@]}"; do
+            for attempt in 1 2; do
+              echo "::group::try $url (attempt $attempt)"
+              sed -i -E "s|^distributionUrl=.*|distributionUrl=${url}|" gradle/wrapper/gradle-wrapper.properties
+              if run_build; then
+                echo "::endgroup::"
+                exit 0
+              fi
+              echo "::endgroup::"
+              sleep 15
+            done
+          done
+
+          # Last resort: same distro, but retry the whole build again in
+          # case only the plugin-portal/Maven Central request was the
+          # transiently-unreachable part, not the distribution download.
+          for attempt in 1 2 3; do
+            echo "::group::final retry $attempt"
+            if run_build; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            sleep 20
+          done
+
+          echo "all Gradle distributions and retries failed"
+          exit 1
+
+      - name: Upload debug APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shark-debug-apk
+          path: app/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
